@@ -64,7 +64,11 @@
   .mid{flex:1;display:flex;align-items:center;gap:6px;min-width:30px}
   .mid .ln{flex:1;height:2px;background:repeating-linear-gradient(90deg,#3a4c60 0 6px,transparent 6px 11px)}
   .mid svg{width:clamp(22px,3vw,34px);height:clamp(22px,3vw,34px);fill:var(--accent);transform:rotate(90deg)}
-  .route-msg{font-size:clamp(20px,2.8vw,32px);color:var(--muted);font-weight:600}
+  .route-msg{flex:1;min-width:0;font-size:clamp(20px,2.8vw,32px);color:var(--muted);font-weight:600}
+  .route-err{font-size:14px;font-weight:400;color:var(--bad);margin-top:4px}
+  .lookup{flex:0 0 auto;background:var(--accent);color:#1a1206;border:0;border-radius:12px;padding:12px 18px;font-size:clamp(15px,1.9vw,19px);font-weight:700;cursor:pointer}
+  .lookup:active{transform:scale(.97)}
+  .src{opacity:.7}
   .prog{position:relative;height:6px;background:#223040;border-radius:3px}
   .prog .bar{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:3px}
   .prog-meta{display:flex;justify-content:space-between;color:var(--muted);font-size:13px;margin-top:-4px}
@@ -132,7 +136,7 @@
 
 <div class="overlay" id="settings" hidden>
   <div class="panel">
-    <h2>Settings <span style="font-size:13px;color:var(--muted);font-weight:400">· version 5</span></h2>
+    <h2>Settings <span style="font-size:13px;color:var(--muted);font-weight:400">· version 6</span></h2>
     <span class="lbl">Home location</span>
     <div class="two">
       <input type="text" id="sLat" inputmode="decimal" placeholder="Latitude (e.g. 42.3314)">
@@ -198,7 +202,7 @@
   };
 
   /* ---------- Settings ---------- */
-  var DEFAULTS = { lat: null, lon: null, radiusMi: 10, hideGround: true, nightDim: true,
+  var DEFAULTS = { lat: null, lon: null, radiusMi: 10, hideGround: true, nightDim: true, faKey: '',
                    relay: 'https://overhead-relay.davidsondoodle.workers.dev' };
   var STORE_KEY = 'overhead.settings.v1';
   function loadSettings() {
@@ -231,6 +235,7 @@
       settings.lat = la; settings.lon = lo; URL_LOCKED = true;
     }
     if (r > 0 && r <= 250) settings.radiusMi = r;
+    if (p.key) settings.faKey = p.key;   // access key for FlightAware lookups via the relay
   })();
 
   var DEMO = /[?&]demo=1\b/.test(location.search);
@@ -239,6 +244,7 @@
   /* ---------- State ---------- */
   var state = { planes: [], lastOk: 0, error: null, everOk: false, sourceIdx: 0, source: '', selectedHex: null, selectedUntil: 0 };
   var info = {};          // key (hex|callsign) -> {pending} | {t, aircraft, route} | {t, failed}
+  var fa = {};            // callsign -> {pending} | {t, route} | {t, notFound} | {t, error}   (FlightAware, on tap)
   var queue = [], active = 0;
 
   /* ---------- Geo helpers ---------- */
@@ -281,8 +287,15 @@
   /* ---------- Plane descriptors ---------- */
   function keyOf(p) { return p.hex + '|' + p.callsign; }
   function infoOf(p) { return info[keyOf(p)] || null; }
-  function rawRouteOf(p) { var i = infoOf(p); var r = i && i.route; return (r && r.origin && r.destination) ? r : null; }
-  function routeOf(p) { var r = rawRouteOf(p); return (r && plausible(p, r)) ? r : null; }
+  function faOf(p) { return p.callsign ? (fa[p.callsign] || null) : null; }
+  function rawRouteOf(p) {
+    var f = faOf(p); if (f && f.route) return f.route;
+    var i = infoOf(p); var r = i && i.route; return (r && r.origin && r.destination) ? r : null;
+  }
+  function routeOf(p) {
+    var f = faOf(p); if (f && f.route) return f.route;          // FlightAware answers are live, trust them
+    var r = rawRouteOf(p); return (r && plausible(p, r)) ? r : null;
+  }
   // The route database is keyed by callsign and is sometimes stale (callsigns get
   // reused for different routes, or the return leg). Reject a route if the plane
   // is far off the line between the airports, or flying away from the destination.
@@ -433,7 +446,46 @@
   setInterval(function () {
     var now = Date.now();
     for (var k in info) if (!info[k].pending && now - info[k].t > 6 * 3600000) delete info[k];
+    for (var c in fa) if (!fa[c].pending && now - fa[c].t > 12 * 3600000) delete fa[c];
   }, 3600000);
+
+  /* ---------- FlightAware lookup (only when someone taps the button) ---------- */
+  function lookupFA(p) {
+    var cs = p.callsign;
+    if (!cs || (fa[cs] && fa[cs].pending)) return;
+    state.selectedHex = p.hex; state.selectedUntil = Date.now() + 180000;   // keep this plane on screen
+    fa[cs] = { pending: true, t: Date.now() };
+    render();
+    var relay = (settings.relay || '').replace(/\/+$/, '');
+    var ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 15000);
+    fetch(relay + '/fa/flight/' + encodeURIComponent(cs), {
+      headers: { 'X-Overhead-Key': settings.faKey || '' }, signal: ctrl ? ctrl.signal : undefined
+    }).then(function (r) {
+      clearTimeout(timer);
+      return r.json().then(function (j) { return { ok: r.ok, status: r.status, j: j }; });
+    }).then(function (x) {
+      var j = x.j || {};
+      if (x.ok && j.found && j.origin && j.destination) {
+        fa[cs] = { t: Date.now(), route: { source: 'fa', callsign: cs, callsign_iata: j.ident_iata,
+          origin: j.origin, destination: j.destination, progress: j.progress, departed: j.departed, eta: j.eta } };
+      } else if (x.ok) {
+        fa[cs] = { t: Date.now(), notFound: true };
+      } else {
+        fa[cs] = { t: Date.now(), error: x.status === 403 ? 'Access key missing or wrong' : (j.error || 'Lookup failed') };
+      }
+      render();
+    }).catch(function () {
+      clearTimeout(timer);
+      fa[cs] = { t: Date.now(), error: 'Couldn’t reach the relay' };
+      render();
+    });
+  }
+  function fmtTime(iso) {
+    if (!iso) return '';
+    var d = new Date(iso);
+    return isNaN(d) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
 
   /* ---------- Featured selection ---------- */
   function featuredPlane() {
@@ -530,19 +582,36 @@
           '<div class="ap"><div class="code">' + esc(apCode(r.origin)) + '</div><div class="city">' + esc(apCity(r.origin)) + '</div></div>' +
           '<div class="mid"><span class="ln"></span>' + MID_PLANE + '<span class="ln"></span></div>' +
           '<div class="ap dest"><div class="code">' + esc(apCode(r.destination)) + '</div><div class="city">' + esc(apCity(r.destination)) + '</div></div></div>';
-        var a = distNm(r.origin.latitude, r.origin.longitude, p.lat, p.lon);
-        var b = distNm(p.lat, p.lon, r.destination.latitude, r.destination.longitude);
-        if (a + b > 0) {
-          var pct = Math.max(2, Math.min(100, a / (a + b) * 100));
-          h += '<div class="prog"><div class="bar" style="width:' + pct.toFixed(1) + '%"></div></div>' +
-               '<div class="prog-meta"><span>' + fmtMi(a) + ' flown</span><span>' + fmtMi(b) + ' to go</span></div>';
+        if (r.source === 'fa') {
+          // FlightAware route: progress and times come from FlightAware
+          var fp = num(r.progress) != null ? Math.max(2, Math.min(100, r.progress)) : null;
+          if (fp != null) h += '<div class="prog"><div class="bar" style="width:' + fp.toFixed(0) + '%"></div></div>';
+          h += '<div class="prog-meta"><span>' + (r.departed ? 'Departed ' + esc(fmtTime(r.departed)) : '') +
+               ' <span class="src">· FlightAware</span></span><span>' + (r.eta ? 'Arrives ' + esc(fmtTime(r.eta)) : '') + '</span></div>';
+        } else if (num(r.origin.latitude) != null && num(r.destination.latitude) != null) {
+          var a = distNm(r.origin.latitude, r.origin.longitude, p.lat, p.lon);
+          var b = distNm(p.lat, p.lon, r.destination.latitude, r.destination.longitude);
+          if (a + b > 0) {
+            var pct = Math.max(2, Math.min(100, a / (a + b) * 100));
+            h += '<div class="prog"><div class="bar" style="width:' + pct.toFixed(1) + '%"></div></div>' +
+                 '<div class="prog-meta"><span>' + fmtMi(a) + ' flown</span><span>' + fmtMi(b) + ' to go</span></div>';
+          }
         }
       } else {
+        var f = faOf(p);
         var msg = (!i || i.pending) ? 'Looking up route…'
+          : (f && f.pending) ? 'Asking FlightAware…'
+          : (f && f.notFound) ? 'FlightAware has no route for this flight'
           : rawRouteOf(p) ? 'Route unconfirmed'
           : (p.cat === 'A7' ? 'Helicopter · no published route'
           : (isPrivate(p) ? 'Private flight · no published route' : 'Route not available'));
-        h += '<div class="f-route"><div class="route-msg">' + esc(msg) + '</div></div>';
+        var btn = '';
+        if (i && !i.pending && p.callsign && settings.relay && !(f && (f.pending || f.notFound))) {
+          btn = '<button class="lookup" type="button" data-lookup="' + esc(p.hex) + '">' +
+                (f && f.error ? 'Try again' : 'Look up route') + '</button>';
+        }
+        h += '<div class="f-route"><div class="route-msg">' + esc(msg) +
+             (f && f.error ? '<div class="route-err">' + esc(f.error) + '</div>' : '') + '</div>' + btn + '</div>';
       }
       var hdg = p.track == null ? '—'
         : '<span class="hdg" style="transform:rotate(' + p.track.toFixed(0) + 'deg)">↑</span> ' + compass(p.track);
@@ -593,6 +662,13 @@
   }
   $('radar').addEventListener('click', function (e) { var h = hexFromEvent(e); if (h) select(h); });
   $('list').addEventListener('click', function (e) { var h = hexFromEvent(e); if (h) select(h); });
+  $('featured').addEventListener('click', function (e) {
+    var t = e.target;
+    while (t && t !== this && !(t.getAttribute && t.getAttribute('data-lookup'))) t = t.parentNode;
+    if (!t || t === this) return;
+    var hex = t.getAttribute('data-lookup');
+    for (var i = 0; i < state.planes.length; i++) if (state.planes[i].hex === hex) { lookupFA(state.planes[i]); break; }
+  });
 
   $('fsBtn').addEventListener('click', function () {
     var d = document.documentElement;
@@ -684,6 +760,7 @@
     { hex: 'a0b7e3', cs: 'SWA2290', iata: 'WN2290', air: 'Southwest Airlines', o: ['MDW','Chicago',41.7868,-87.7522], d: ['BWI','Baltimore',39.1754,-76.6683], mfr: 'BOEING', type: '737-8 MAX', reg: 'N8711Q', t: 'B38M', alt: 36000, gs: 465, rate: 0, off: [-4, -3], trk: 95 },
     { hex: 'ab12f0', cs: 'UAL611', iata: 'UA611', air: 'United Airlines', o: ['ORD','Chicago',41.9742,-87.9073], d: ['BOS','Boston',42.3656,-71.0096], mfr: 'AIRBUS SAS', type: 'A320-232', reg: 'N441UA', t: 'A320', alt: 34000, gs: 480, rate: 0, off: [5, 4], trk: 80 },
     { hex: 'a3c9d1', cs: 'AAL2048', iata: 'AA2048', air: 'American Airlines', o: ['DFW','Dallas-Fort Worth',32.8998,-97.0403], d: ['DTW','Detroit',42.2124,-83.3534], mfr: 'BOEING', type: '737-823', reg: 'N921NN', t: 'B738', alt: 9500, gs: 280, rate: -1200, off: [-1, -6], trk: 40 },
+    { hex: 'a1f0e7', cs: 'UAL544', iata: 'UA544', air: 'United Airlines', o: ['LAX','Los Angeles',33.9416,-118.4085], d: ['SFO','San Francisco',37.6213,-122.379], mfr: 'BOEING', type: '737-924ER', reg: 'N68801', t: 'B739', alt: 33000, gs: 470, rate: 0, off: [1, -1.5], trk: 75 },
     { hex: 'a66b21', cs: 'N5521K', reg: 'N5521K', mfr: 'CESSNA', type: '172S', t: 'C172', alt: 3500, gs: 105, rate: 0, off: [-3, 2], trk: 290 },
     { hex: 'ac0f44', cs: 'EDV5203', iata: '9E5203', air: 'Endeavor Air', o: ['DTW','Detroit',42.2124,-83.3534], d: ['LGA','New York',40.7769,-73.874], mfr: 'BOMBARDIER INC', type: 'CRJ-900LR', reg: 'N937XJ', t: 'CRJ9', alt: 14000, gs: 330, rate: 2200, off: [6.5, -2], trk: 110 }
   ];
