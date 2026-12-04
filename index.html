@@ -198,7 +198,8 @@
   };
 
   /* ---------- Settings ---------- */
-  var DEFAULTS = { lat: null, lon: null, radiusMi: 10, hideGround: true, nightDim: true, relay: '' };
+  var DEFAULTS = { lat: null, lon: null, radiusMi: 10, hideGround: true, nightDim: true,
+                   relay: 'https://overhead-relay.davidsondoodle.workers.dev' };
   var STORE_KEY = 'overhead.settings.v1';
   function loadSettings() {
     var s = {}, k;
@@ -213,6 +214,24 @@
     try { localStorage.setItem(STORE_KEY, JSON.stringify(settings)); } catch (e) {}
   }
   var settings = loadSettings();
+  if (!settings.relay) settings.relay = DEFAULTS.relay;
+
+  // Location (and optional radius) can come from the address, e.g.
+  //   .../flight-board/?lat=40.857&lon=-82.347&radius=15
+  // so a kiosk browser can be set up without typing into Settings.
+  var URL_LOCKED = false;
+  (function () {
+    var q = location.search.replace(/^\?/, '').split('&'), p = {};
+    for (var i = 0; i < q.length; i++) {
+      var kv = q[i].split('=');
+      if (kv[0]) p[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || '');
+    }
+    var la = parseFloat(p.lat), lo = parseFloat(p.lon), r = parseFloat(p.radius);
+    if (!isNaN(la) && !isNaN(lo) && Math.abs(la) <= 90 && Math.abs(lo) <= 180) {
+      settings.lat = la; settings.lon = lo; URL_LOCKED = true;
+    }
+    if (r > 0 && r <= 250) settings.radiusMi = r;
+  })();
 
   var DEMO = /[?&]demo=1\b/.test(location.search);
   if (DEMO && settings.lat == null) { settings.lat = 42.2808; settings.lon = -83.7430; }
