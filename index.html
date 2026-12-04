@@ -132,7 +132,7 @@
 
 <div class="overlay" id="settings" hidden>
   <div class="panel">
-    <h2>Settings</h2>
+    <h2>Settings <span style="font-size:13px;color:var(--muted);font-weight:400">· version 5</span></h2>
     <span class="lbl">Home location</span>
     <div class="two">
       <input type="text" id="sLat" inputmode="decimal" placeholder="Latitude (e.g. 42.3314)">
@@ -292,7 +292,9 @@
     var od = distNm(o.latitude, o.longitude, d.latitude, d.longitude);
     var op = distNm(o.latitude, o.longitude, p.lat, p.lon);
     var pd = distNm(p.lat, p.lon, d.latitude, d.longitude);
-    if (od > 0 && (op + pd) / od > 1.3 && (op + pd - od) > 60) return false;
+    // Extra distance the plane's position adds to the trip; real flights rarely detour
+    // more than ~15% of the route (or 60 nm on short hops).
+    if (op + pd - od > Math.max(60, 0.15 * od)) return false;
     if (p.track != null && !p.ground && op > 40 && pd > 40) {
       var b = bearing(p.lat, p.lon, d.latitude, d.longitude);
       var diff = Math.abs(((p.track - b) % 360 + 540) % 360 - 180);
@@ -706,6 +708,13 @@
   }
 
   /* ---------- Start ---------- */
+  // Reload once a night (about 3:30 am) so a wall display picks up page updates
+  var startedAt = Date.now();
+  setInterval(function () {
+    var d = new Date();
+    if (d.getHours() === 3 && d.getMinutes() >= 30 && Date.now() - startedAt > 3600000) location.reload();
+  }, 60000);
+
   tick(); setInterval(tick, 1000);
   render();
   if (settings.lat == null) openSettings();
