@@ -281,7 +281,25 @@
   /* ---------- Plane descriptors ---------- */
   function keyOf(p) { return p.hex + '|' + p.callsign; }
   function infoOf(p) { return info[keyOf(p)] || null; }
-  function routeOf(p) { var i = infoOf(p); var r = i && i.route; return (r && r.origin && r.destination) ? r : null; }
+  function rawRouteOf(p) { var i = infoOf(p); var r = i && i.route; return (r && r.origin && r.destination) ? r : null; }
+  function routeOf(p) { var r = rawRouteOf(p); return (r && plausible(p, r)) ? r : null; }
+  // The route database is keyed by callsign and is sometimes stale (callsigns get
+  // reused for different routes, or the return leg). Reject a route if the plane
+  // is far off the line between the airports, or flying away from the destination.
+  function plausible(p, r) {
+    var o = r.origin, d = r.destination;
+    if (num(o.latitude) == null || num(d.latitude) == null) return true;
+    var od = distNm(o.latitude, o.longitude, d.latitude, d.longitude);
+    var op = distNm(o.latitude, o.longitude, p.lat, p.lon);
+    var pd = distNm(p.lat, p.lon, d.latitude, d.longitude);
+    if (od > 0 && (op + pd) / od > 1.3 && (op + pd - od) > 60) return false;
+    if (p.track != null && !p.ground && op > 40 && pd > 40) {
+      var b = bearing(p.lat, p.lon, d.latitude, d.longitude);
+      var diff = Math.abs(((p.track - b) % 360 + 540) % 360 - 180);
+      if (diff > 75) return false;
+    }
+    return true;
+  }
   function isPrivate(p) {
     return !p.callsign || /^N[0-9][0-9A-Z]{0,4}$/.test(p.callsign) || (p.reg && p.callsign === p.reg.replace(/-/g, ''));
   }
@@ -519,6 +537,7 @@
         }
       } else {
         var msg = (!i || i.pending) ? 'Looking up route…'
+          : rawRouteOf(p) ? 'Route unconfirmed'
           : (p.cat === 'A7' ? 'Helicopter · no published route'
           : (isPrivate(p) ? 'Private flight · no published route' : 'Route not available'));
         h += '<div class="f-route"><div class="route-msg">' + esc(msg) + '</div></div>';
